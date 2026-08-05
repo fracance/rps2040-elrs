@@ -1,0 +1,25 @@
+# Build directories
+/build/
+build*/
+bin/
+out/
+
+# Firmware binary outputs & test executables
+*.uf2
+*.elf
+*.bin
+*.hex
+*.map
+*.dis
+test_crsf_runner
+
+# Local Pico SDK directory (if not managed via git submodule)
+/pico-sdk/
+
+# IDEs and OS files
+.vscode/
+.idea/
+.clion/
+*.swp
+*~
+.DS_Store
