@@ -7,6 +7,7 @@
 
 #include "crsf.h"
 #include "usb_descriptors.h"
+#include "neopixel.h"
 
 // Configuration Defines
 #define UART_ID          uart0
@@ -18,20 +19,23 @@
 // Global channel storage and status state
 static uint16_t crsf_channels[CRSF_NUM_CHANNELS];
 static elrs_joystick_report_t joystick_report;
-static uint32_t last_crsf_frame_ms = 0;
 static uint32_t last_led_toggle_ms = 0;
 static bool led_state = false;
+static enum { LED_MODE_OFF, LED_MODE_SEARCHING, LED_MODE_ACTIVE } last_led_mode = LED_MODE_OFF;
 
 void init_hardware(void) {
-    // Initialize standard I/O (optional USB CDC for debugging if enabled)
+    // Initialize standard I/O
     stdio_init_all();
 
-    // Initialize Onboard Status LED
+    // Initialize Standard Onboard GPIO LED (GP25 for Pico)
     gpio_init(LED_PIN);
     gpio_set_dir(LED_PIN, GPIO_OUT);
     gpio_put(LED_PIN, false);
 
-    // Initialize UART for ExpressLRS CRSF protocol
+    // Initialize Waveshare RP2040-Zero Neopixel (GPIO 16)
+    neopixel_init(NEOPIXEL_PIN);
+
+    // Initialize UART for ExpressLRS CRSF protocol at 420,000 baud
     uart_init(UART_ID, BAUD_RATE);
     gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
     gpio_set_function(UART_RX_PIN, GPIO_FUNC_UART);
@@ -83,15 +87,29 @@ static void send_hid_report(void) {
 }
 
 static void handle_led_status(uint32_t current_ms) {
-    // If receiving active CRSF frames (within 200ms), LED is solid ON.
-    // Otherwise, toggle LED every 250ms (fast blink waiting for receiver).
-    if (current_ms - last_crsf_frame_ms < 200) {
-        gpio_put(LED_PIN, true);
+    uint32_t last_valid_frame = crsf_get_last_valid_frame_ms();
+    bool is_active = (last_valid_frame > 0) && (current_ms - last_valid_frame < 500);
+
+    if (is_active) {
+        // Active Link Mode: Set to Solid GREEN when entering active state
+        if (last_led_mode != LED_MODE_ACTIVE) {
+            last_led_mode = LED_MODE_ACTIVE;
+            gpio_put(LED_PIN, true);
+            neopixel_set_rgb(COLOR_ACTIVE); // Solid Green
+        }
     } else {
-        if (current_ms - last_led_toggle_ms >= 250) {
+        // Searching Mode: Blink Cyan/Blue every 250ms
+        if (last_led_mode == LED_MODE_ACTIVE || (current_ms - last_led_toggle_ms >= 250)) {
+            last_led_mode = LED_MODE_SEARCHING;
             last_led_toggle_ms = current_ms;
             led_state = !led_state;
             gpio_put(LED_PIN, led_state);
+
+            if (led_state) {
+                neopixel_set_rgb(COLOR_SEARCHING); // Cyan/Blue ON
+            } else {
+                neopixel_set_rgb(COLOR_OFF);       // OFF
+            }
         }
     }
 }
@@ -105,18 +123,17 @@ int main(void) {
 
         uint32_t now = to_ms_since_boot(get_absolute_time());
 
-        // Process incoming UART bytes from ELRS receiver
+        // Process incoming UART bytes from ELRS receiver at maximum hardware speed
         while (uart_is_readable(UART_ID)) {
             uint8_t b = uart_getc(UART_ID);
 
-            if (crsf_parse_byte(b, crsf_channels)) {
-                last_crsf_frame_ms = now;
+            if (crsf_parse_byte_ts(b, crsf_channels, now)) {
                 update_hid_report();
                 send_hid_report();
             }
         }
 
-        // Update LED status indicator
+        // Update LED status indicator on state changes only
         handle_led_status(now);
     }
 

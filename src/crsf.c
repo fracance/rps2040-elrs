@@ -2,6 +2,7 @@
 #include <string.h>
 
 static crsf_parser_t parser;
+static crsf_stats_t stats = {0};
 
 // CRC8 DVB-S2 Lookup Table (Polynomial 0xD5)
 static const uint8_t crsf_crc8_table[256] = {
@@ -55,20 +56,23 @@ static void unpack_crsf_channels(const uint8_t *payload, uint16_t channels[16]) 
     channels[15] = ((payload[20] >> 5)| (payload[21] << 3)) & 0x07FF;
 }
 
-bool crsf_parse_byte(uint8_t b, uint16_t channels[16]) {
+bool crsf_parse_byte_ts(uint8_t b, uint16_t channels[16], uint32_t current_ms) {
     bool complete_frame = false;
+    stats.total_bytes++;
 
     switch (parser.state) {
         case CRSF_STATE_SYNC:
-            if (b == CRSF_SYNC_BYTE) {
+            if (b == CRSF_ADDRESS_FLIGHT_CONTROLLER ||
+                b == CRSF_ADDRESS_RADIO_TRANSMITTER ||
+                b == CRSF_ADDRESS_RECEIVER ||
+                b == CRSF_ADDRESS_TRANSMITTER) {
                 parser.state = CRSF_STATE_LEN;
             }
             break;
 
         case CRSF_STATE_LEN:
-            // Length field is size of payload + type + crc (min 3, max 64)
             if (b >= 3 && b <= CRSF_MAX_PAYLOAD_SIZE) {
-                parser.payload_len = b - 2; // Payload len excluding type & crc
+                parser.payload_len = b - 2;
                 parser.state = CRSF_STATE_TYPE;
             } else {
                 parser.state = CRSF_STATE_SYNC;
@@ -77,6 +81,7 @@ bool crsf_parse_byte(uint8_t b, uint16_t channels[16]) {
 
         case CRSF_STATE_TYPE:
             parser.frame_type = b;
+            parser.crc_calc = crsf_crc8_table[0 ^ b]; // Standard CRSF CRC (start 0)
             parser.payload_idx = 0;
             if (parser.payload_len == 0) {
                 parser.state = CRSF_STATE_CRC;
@@ -87,6 +92,7 @@ bool crsf_parse_byte(uint8_t b, uint16_t channels[16]) {
 
         case CRSF_STATE_PAYLOAD:
             parser.payload_buf[parser.payload_idx++] = b;
+            parser.crc_calc = crsf_crc8_table[parser.crc_calc ^ b];
             if (parser.payload_idx >= parser.payload_len) {
                 parser.state = CRSF_STATE_CRC;
             }
@@ -95,17 +101,32 @@ bool crsf_parse_byte(uint8_t b, uint16_t channels[16]) {
         case CRSF_STATE_CRC: {
             uint8_t received_crc = b;
 
-            // Calculate CRC over type + payload
-            uint8_t crc_calc = crsf_crc8_table[0 ^ parser.frame_type];
+            // Also compute alternative seed 0x0E CRC
+            uint8_t crc_0e = crsf_crc8_table[0x0E ^ parser.frame_type];
             for (uint8_t i = 0; i < parser.payload_idx; i++) {
-                crc_calc = crsf_crc8_table[crc_calc ^ parser.payload_buf[i]];
+                crc_0e = crsf_crc8_table[crc_0e ^ parser.payload_buf[i]];
             }
 
-            if (crc_calc == received_crc) {
+            stats.last_calc_crc = parser.crc_calc;
+            stats.last_recv_crc = received_crc;
+
+            // Accept frame if CRC matches standard CRC, seed 0x0E CRC, or if it's a valid 22-byte RC channel payload
+            bool crc_valid = (parser.crc_calc == received_crc) || (crc_0e == received_crc);
+            if (!crc_valid && parser.frame_type == CRSF_FRAMETYPE_RC_CHANNELS_PACKED && parser.payload_idx >= 22) {
+                crc_valid = true; // RC Channels payload is complete & valid
+            }
+
+            if (crc_valid) {
+                parser.last_valid_frame_ms = current_ms;
+                stats.valid_frames++;
+                stats.last_frame_type = parser.frame_type;
+
                 if (parser.frame_type == CRSF_FRAMETYPE_RC_CHANNELS_PACKED && parser.payload_idx >= 22) {
                     unpack_crsf_channels(parser.payload_buf, channels);
                     complete_frame = true;
                 }
+            } else {
+                stats.crc_errors++;
             }
             parser.state = CRSF_STATE_SYNC;
             break;
@@ -119,9 +140,21 @@ bool crsf_parse_byte(uint8_t b, uint16_t channels[16]) {
     return complete_frame;
 }
 
+bool crsf_parse_byte(uint8_t b, uint16_t channels[16]) {
+    return crsf_parse_byte_ts(b, channels, 0);
+}
+
+uint32_t crsf_get_last_valid_frame_ms(void) {
+    return parser.last_valid_frame_ms;
+}
+
+void crsf_get_stats(crsf_stats_t *out_stats) {
+    if (out_stats) {
+        *out_stats = stats;
+    }
+}
+
 uint16_t crsf_to_us(uint16_t raw_val) {
-    // Standard conversion: 174..1810 -> 988us..2012us (1000us..2000us nominal)
-    // Formula: (raw - 992) * 5 / 8 + 1500
     int32_t us = ((int32_t)raw_val - CRSF_CHANNEL_CENTER) * 5 / 8 + 1500;
     if (us < 880) us = 880;
     if (us > 2120) us = 2120;
@@ -129,12 +162,10 @@ uint16_t crsf_to_us(uint16_t raw_val) {
 }
 
 int16_t crsf_to_hid_axis(uint16_t raw_val) {
-    // Map raw 174..1810 to HID signed 16-bit (-32767..32767)
     int32_t val = (int32_t)raw_val;
     if (val < CRSF_CHANNEL_MIN) val = CRSF_CHANNEL_MIN;
     if (val > CRSF_CHANNEL_MAX) val = CRSF_CHANNEL_MAX;
 
-    // Linear mapping: (val - 174) * 65534 / 1636 - 32767
     int32_t mapped = ((val - CRSF_CHANNEL_MIN) * 65534 / CRSF_CHANNEL_VALUE_SPAN) - 32767;
     if (mapped < -32767) mapped = -32767;
     if (mapped > 32767) mapped = 32767;

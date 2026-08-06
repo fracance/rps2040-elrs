@@ -13,9 +13,9 @@ Plug your Pico into your PC and use your RC transmitter (RadioMaster Pocket, Box
 - 🎮 **Standard USB Gamepad Class**:
   - **6 Analog Axes**: Roll (X), Pitch (Y), Throttle (Z), Yaw (Rz), Aux 1 (Rx), Aux 2 (Ry).
   - **16 Digital Buttons**: Aux 3 through Aux 16 (Arm switch, turtle mode, flight modes, etc.).
-- 💡 **Status Indicator LED**:
-  - **Blinking**: Searching / waiting for ELRS CRSF signal.
-  - **Solid ON**: Valid CRSF signal received & active.
+- 💡 **Status Indicator LED (Pico & Waveshare RP2040-Zero)**:
+  - 🔵 **Blinking Cyan/Blue** (or Blinking GP25 LED): Searching / waiting for ELRS CRSF signal.
+  - 🟢 **Solid Green** (or Solid GP25 LED): Valid CRSF signal received & active.
 
 ---
 
